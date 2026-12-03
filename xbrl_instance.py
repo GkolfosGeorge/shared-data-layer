@@ -94,7 +94,9 @@ def _contexts(root, cik: int | None) -> dict[str, tuple[str | None, str]]:
             s, e = p.find(f"{XBRLI}startDate"), p.find(f"{XBRLI}endDate")
             if s is None or e is None:
                 continue
-            out[c.get("id")] = (s.text.strip(), e.text.strip())
+            s, e = s.text.strip(), e.text.strip()
+            # a one-day duration (start = end): companyfacts writes it with no start (v0.1.31)
+            out[c.get("id")] = (None, e) if s == e else (s, e)
     return out
 
 

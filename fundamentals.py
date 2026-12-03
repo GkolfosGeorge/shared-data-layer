@@ -810,6 +810,53 @@ def _upsert_batch(conn, batch: list[dict]) -> int:
     return result.rowcount
 
 
+def existing_periods(ticker: str, engine: Engine) -> pd.DataFrame:
+    """Every (metric, form, fiscal_year, period) already stored for one ticker."""
+    from sqlalchemy import text
+
+    sql = text("""SELECT m.name AS metric, ft.name AS form_type, f.fiscal_year,
+                         f.fiscal_period, f.period_start, f.period_end
+                  FROM fundamentals f
+                  JOIN metric_lookup m     ON m.id  = f.metric_id
+                  JOIN form_type_lookup ft ON ft.id = f.form_type_id
+                  WHERE f.ticker = :t""")
+    with engine.connect() as conn:
+        out = pd.DataFrame(conn.execute(sql, {"t": ticker}).fetchall(),
+                           columns=["metric", "form_type", "fiscal_year", "fiscal_period",
+                                    "period_start", "period_end"])
+    for c in ("period_start", "period_end"):
+        out[c] = pd.to_datetime(out[c])
+    return out
+
+
+def drop_known_periods(df: pd.DataFrame, existing: pd.DataFrame,
+                       tol_days: int = OWN_PERIOD_TOLERANCE_DAYS) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    v0.1.31: never store a period twice under two fiscal years.
+
+    The v0.1.29 relabel decides labels from what the SEC sends TODAY; the
+    database may already hold the same period under the label an older run
+    gave it. Example (CRM, 23/11/2026): FY 2020-02-01 → 2021-01-31 was stored as
+    fiscal_year 2021 in August; the weekly ingest parsed it as 12021 and, the
+    key being free, inserted a second copy of all 18 metrics.
+
+    A row is dropped when the database already has the same metric, form and
+    fiscal_period with period_end (and period_start, or both empty) within
+    ±tol_days, under a DIFFERENT fiscal_year. Same fiscal_year = the normal
+    ON CONFLICT path, kept. Returns (rows to write, rows dropped).
+    """
+    if df.empty or existing.empty:
+        return df, df.iloc[0:0]
+    tol = pd.Timedelta(days=tol_days)
+    m = df.reset_index().merge(existing, on=["metric", "form_type", "fiscal_period"], suffixes=("", "_db"))
+    near_end = (m["period_end"] - m["period_end_db"]).abs() <= tol
+    both_instant = m["period_start"].isna() & m["period_start_db"].isna()
+    near_start = (m["period_start"] - m["period_start_db"]).abs() <= tol
+    other_fy = m["fiscal_year"].astype(int) != m["fiscal_year_db"].astype(int)
+    hit = m.loc[near_end & (both_instant | near_start) & other_fy, "index"].unique()
+    return df.drop(index=hit), df.loc[hit]
+
+
 def upsert_fundamentals(
     df: pd.DataFrame, engine: Engine, caches: dict[str, dict[str, int]] | None = None
 ) -> dict:
@@ -925,6 +972,12 @@ def ingest_fundamentals_for_ticker(
                       f"και το XBRL της δεν διαβάστηκε: {a['error']}")
 
     df = parse_companyfacts(ticker, cik, facts)
+    try:
+        df, known = drop_known_periods(df, existing_periods(ticker, engine))
+        if len(known):
+            print(f"🛡️  {ticker}: {len(known)} γραμμές υπάρχουν ήδη με άλλη χρονιά, δεν γράφονται")
+    except Exception as e:      # the check must never block the ingest
+        print(f"⚠️  {ticker}: έλεγχος διπλών περιόδων απέτυχε: {type(e).__name__}: {e}")
     result = upsert_fundamentals(df, engine, caches=caches)
     print(f"✅ {ticker}: {result['inserted']}/{result['attempted']} rows inserted.")
     return {"ticker": ticker, "status": "ok", "xbrl_filings": sum(not a["error"] for a in added), **result}
